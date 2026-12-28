@@ -67,6 +67,11 @@ jobs:
 Sorties : `docker-checks.yml` expose `image` et `artifact` ; `docker-publish.yml`
 expose `digest`.
 
+Les runners auto-hébergés de l'organisation sont réservés aux dépôts privés :
+un dépôt public (par exemple `openclaw-image` ou `actions-runner-image`) doit
+passer `runs-on: ubuntu-latest` et `hygiene-runs-on: ubuntu-latest` pour éviter
+que les jobs restent en file d'attente.
+
 ### Ce qui est vérifié
 
 1. **Hygiène des workflows** : `permissions` explicite au niveau du workflow,
