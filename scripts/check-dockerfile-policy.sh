@@ -66,6 +66,17 @@ summary() {
   fi
 }
 
+measure_image_bytes() {
+  local img="$1" cid size
+  cid="$(docker create "$img")" || return 1
+  if ! size="$(docker export "$cid" | wc -c)"; then
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+    return 1
+  fi
+  docker rm -f "$cid" >/dev/null 2>&1 || true
+  printf '%s' "${size//[[:space:]]/}"
+}
+
 if [ ! -f "$policy_file" ]; then
   echo "::error::politique Docker introuvable : $policy_file" >&2
   exit 1
@@ -219,26 +230,30 @@ if [ -n "$bad" ]; then printf "%s" "$bad"; exit 1; fi'
     fi
   fi
 
-  # Budget de taille (taille non compressée rapportée par Docker)
-  image_bytes="$(docker image inspect --format '{{.Size}}' "$image")"
-  if [[ "$image_bytes" =~ ^[0-9]+$ ]]; then
-    size_mib=$(( (image_bytes + 1048575) / 1048576 ))
-    delta=$(( size_mib - max_size_mib ))
-    echo "Taille de l'image : ${size_mib} MiB / budget ${max_size_mib} MiB (${image_bytes} octets)"
-    summary "### Politique Docker — \`$image\`"
-    summary ""
-    summary "| Mesure | Valeur |"
-    summary "|---|---|"
-    summary "| Taille non compressée | ${size_mib} MiB |"
-    summary "| Budget (max_size_mib) | ${max_size_mib} MiB |"
-    summary "| Écart | ${delta} MiB |"
-    if [ "$size_mib" -gt "$max_size_mib" ]; then
-      fail "budget de taille dépassé : ${size_mib} MiB > ${max_size_mib} MiB"
+  # Budget de taille : export du rootfs fusionné plutôt que .Size, qui peut
+  # inclure des couches de build avec le containerd image store.
+  if image_bytes="$(measure_image_bytes "$image")"; then
+    if [[ "$image_bytes" =~ ^[0-9]+$ ]]; then
+      size_mib=$(( (image_bytes + 1048575) / 1048576 ))
+      delta=$(( size_mib - max_size_mib ))
+      echo "Taille de l'image : ${size_mib} MiB / budget ${max_size_mib} MiB (${image_bytes} octets)"
+      summary "### Politique Docker — \`$image\`"
+      summary ""
+      summary "| Mesure | Valeur |"
+      summary "|---|---|"
+      summary "| Taille du rootfs décompressé | ${size_mib} MiB |"
+      summary "| Budget (max_size_mib) | ${max_size_mib} MiB |"
+      summary "| Écart | ${delta} MiB |"
+      if [ "$size_mib" -gt "$max_size_mib" ]; then
+        fail "budget de taille dépassé : ${size_mib} MiB > ${max_size_mib} MiB"
+      else
+        pass "budget de taille respecté (${size_mib} MiB <= ${max_size_mib} MiB)"
+      fi
     else
-      pass "budget de taille respecté (${size_mib} MiB <= ${max_size_mib} MiB)"
+      fail "taille d'image illisible pour $image ('$image_bytes')"
     fi
   else
-    fail "taille d'image illisible pour $image ('$image_bytes')"
+    fail "mesure de taille impossible pour $image"
   fi
 
   # Smoke runtime et tests optionnels

@@ -81,8 +81,11 @@ que les jobs restent en file d'attente.
    (`--failure-threshold warning`), images de base taguées et hors `:latest`,
    `USER` final numérique non-root, absence de caches de gestionnaires de
    paquets dans la stage finale.
-3. **Budget de taille** : la taille non compressée de l'image
-   (`docker image inspect .Size`) doit rester sous `max_size_mib`. Le fichier de
+3. **Budget de taille** : la taille décompressée du rootfs final (export de
+   l'image via `docker create` + `docker export`, sans les couches supprimées ni
+   les stages de build) doit rester sous `max_size_mib`. Cette mesure est stable
+   entre les moteurs Docker, y compris avec le containerd image store où
+   `docker image inspect .Size` peut compter des couches de build. Le fichier de
    politique est dans la PR : toute hausse du budget est donc visible et relue.
 4. **Smoke runtime** : conteneur lancé avec l'utilisateur par défaut, root FS en
    lecture seule, `--cap-drop ALL`, `no-new-privileges`, sans réseau ; vérifie
@@ -126,7 +129,7 @@ sans parseur externe :
 # Chemin relatif au dépôt, pour information (le workflow reçoit dockerfile/context).
 dockerfile: Dockerfile
 context: .
-# Plafond de la taille non compressée de l'image, en MiB.
+# Plafond de la taille décompressée du rootfs final, en MiB.
 max_size_mib: 200
 # Règles Hadolint ignorées, séparées par des espaces.
 hadolint_ignore: DL3008 DL3013
