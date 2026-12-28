@@ -146,6 +146,11 @@ trivy_skip_dirs: ""
 trivy_skip_files: ""
 ```
 
+Sur les runners hébergés (`ubuntu-latest`), les jobs Docker libèrent d'abord les
+SDK préinstallés (`.NET`, Android, GHC, CodeQL, Swift) pour que les images
+volumineuses (plusieurs GiB) et le SBOM tiennent sur le disque du runner ; les
+runners auto-hébergés ne sont pas concernés.
+
 Le workflow lit les clés `max_size_mib`, `hadolint_ignore`, `smoke_command`,
 `smoke_tmpfs`, `forbidden_paths`, `test_network`, `trivy_skip_dirs` et
 `trivy_skip_files` ; `dockerfile` et `context` sont passés comme entrées du
