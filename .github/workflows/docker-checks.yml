@@ -33,16 +33,6 @@ on:
         required: false
         default: k3s-lite
         type: string
-      push:
-        description: "Push and sign the image after all checks pass"
-        required: false
-        default: false
-        type: boolean
-      tags:
-        description: "Newline-separated tag names (without image prefix), used when push is true"
-        required: false
-        default: ""
-        type: string
       build-args:
         description: "Newline-separated Docker build arguments"
         required: false
@@ -67,9 +57,9 @@ on:
       image:
         description: "Lowercased image name"
         value: ${{ jobs.checks.outputs.image }}
-      digest:
-        description: "Digest of the pushed image"
-        value: ${{ jobs.publish.outputs.digest }}
+      artifact:
+        description: "Name of the SBOM/report artifact"
+        value: ${{ jobs.checks.outputs.artifact }}
 
 permissions:
   contents: read
@@ -79,8 +69,6 @@ env:
   HADOLINT_SHA256: 5b4c1223c8490760ac79cc6993233a265c6f939ebd76c6abe86b4780b4753c68
   TRIVY_VERSION: v0.77.0
   TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
-  COSIGN_VERSION: v3.1.7
-  COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
 
 jobs:
   hygiene:
@@ -198,6 +186,7 @@ jobs:
         env:
           TRIVY_CACHE: ${{ github.workspace }}/.trivy-cache
           UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+          POLICY_FILE: ${{ inputs.policy-file }}
         run: |
           set -u -o pipefail
           trivy_ignore=()
@@ -206,7 +195,22 @@ jobs:
           elif [ -f "$GITHUB_WORKSPACE/src/.trivyignore" ]; then
             trivy_ignore=(--ignorefile "$GITHUB_WORKSPACE/src/.trivyignore")
           fi
-          args=(image --cache-dir "$TRIVY_CACHE" "${trivy_ignore[@]}" --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1)
+          skip_dirs=""
+          skip_files=""
+          policy_path="$GITHUB_WORKSPACE/src/$POLICY_FILE"
+          if [ -f "$policy_path" ]; then
+            # shellcheck disable=SC1091
+            source "$GITHUB_WORKSPACE/ci/scripts/lib-policy.sh"
+            skip_dirs="$(policy_get "$policy_path" trivy_skip_dirs)"
+            skip_files="$(policy_get "$policy_path" trivy_skip_files)"
+          fi
+          args=(
+            image --cache-dir "$TRIVY_CACHE" "${trivy_ignore[@]}"
+            --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1
+            --skip-files '**/pip/_vendor/bom.cdx.json'
+          )
+          for dir in $skip_dirs; do args+=(--skip-dirs "$dir"); done
+          for file in $skip_files; do args+=(--skip-files "$file"); done
           set +e
           trivy "${args[@]}" --format table local/ci-image:scan | tee trivy-report.txt
           code=${PIPESTATUS[0]}
@@ -241,132 +245,3 @@ jobs:
         uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           sarif_file: trivy.sarif
-
-  publish:
-    name: Push and sign
-    if: ${{ inputs.push }}
-    needs: [hygiene, checks]
-    runs-on: ${{ inputs.runs-on }}
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          path: src
-          persist-credentials: false
-
-      - name: Compute image reference and tags
-        id: meta
-        shell: bash
-        env:
-          IMAGE_INPUT: ${{ inputs.image-name }}
-          TAGS_INPUT: ${{ inputs.tags }}
-        run: |
-          set -euo pipefail
-          image="$(printf '%s' "$IMAGE_INPUT" | tr '[:upper:]' '[:lower:]')"
-          test -n "$image"
-          tags_file="$RUNNER_TEMP/tags.txt"
-          : > "$tags_file"
-          while IFS= read -r tag; do
-            tag="${tag%$'\r'}"
-            tag="${tag#"${tag%%[![:space:]]*}"}"
-            tag="${tag%"${tag##*[![:space:]]}"}"
-            [ -z "$tag" ] && continue
-            if [ "${#tag}" -gt 128 ]; then
-              echo "::error::tag trop long (> 128 caractères) : $tag"
-              exit 1
-            fi
-            case "$tag" in
-              *[!A-Za-z0-9_.-]*)
-                echo "::error::tag invalide : $tag"
-                exit 1
-                ;;
-            esac
-            echo "$image:$tag" >> "$tags_file"
-          done <<< "$TAGS_INPUT"
-          if [ ! -s "$tags_file" ]; then
-            echo "::error::push=true exige au moins un tag dans inputs.tags"
-            exit 1
-          fi
-          {
-            echo "image=$image"
-            echo "tags<<EOF"
-            cat "$tags_file"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Build and push image
-        id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: src/${{ inputs.context }}
-          file: src/${{ inputs.dockerfile }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          platforms: ${{ inputs.platforms }}
-          build-args: ${{ inputs.build-args }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          sbom: true
-          provenance: mode=max
-
-      - name: Download SBOM
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ needs.checks.outputs.artifact }}
-          path: reports
-
-      - name: Install cosign
-        shell: bash
-        run: |
-          set -euo pipefail
-          bin="$RUNNER_TEMP/bin"
-          mkdir -p "$bin"
-          curl -fsSL -o "$bin/cosign" \
-            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
-          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
-          chmod +x "$bin/cosign"
-
-      - name: Sign image and attest SBOM
-        shell: bash
-        env:
-          IMAGE: ${{ steps.meta.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          test -n "$DIGEST"
-          test -f reports/sbom.cdx.json
-          "$RUNNER_TEMP/bin/cosign" sign --yes "${IMAGE}@${DIGEST}"
-          "$RUNNER_TEMP/bin/cosign" attest --yes --type cyclonedx \
-            --predicate reports/sbom.cdx.json "${IMAGE}@${DIGEST}"
-
-      - name: Publish summary
-        if: always()
-        shell: bash
-        env:
-          IMAGE: ${{ steps.meta.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          {
-            echo "### Image publiée"
-            echo ""
-            echo "- Image : \`${IMAGE}\`"
-            echo "- Digest : \`${DIGEST}\`"
-            echo "- Tags :"
-            printf '%s\n' "$TAGS" | sed '/^$/d; s/^/- `/; s/$/`/'
-            echo "- Signature : cosign keyless + attestation CycloneDX"
-          } >> "$GITHUB_STEP_SUMMARY"

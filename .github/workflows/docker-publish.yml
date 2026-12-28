@@ -1,0 +1,218 @@
+---
+name: Docker image publish
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: "Full target image name, e.g. ghcr.io/tasmetu/openclaw-image"
+        required: true
+        type: string
+      dockerfile:
+        description: "Dockerfile path relative to the caller repository root"
+        required: false
+        default: Dockerfile
+        type: string
+      context:
+        description: "Docker build context relative to the caller repository root"
+        required: false
+        default: .
+        type: string
+      policy-file:
+        description: "Docker policy path relative to the caller repository root"
+        required: false
+        default: .github/docker-policy.yml
+        type: string
+      runs-on:
+        description: "Runner label for the Docker jobs"
+        required: false
+        default: k3s
+        type: string
+      hygiene-runs-on:
+        description: "Runner label for the lightweight workflow hygiene job"
+        required: false
+        default: k3s-lite
+        type: string
+      tags:
+        description: "Newline-separated tag names (without image prefix)"
+        required: true
+        type: string
+      build-args:
+        description: "Newline-separated Docker build arguments"
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Target platform (single platform)"
+        required: false
+        default: linux/amd64
+        type: string
+      test-command:
+        description: "Optional command run inside the built image with the repository mounted read-only at /workspace"
+        required: false
+        default: ""
+        type: string
+      upload-sarif:
+        description: "Also produce and upload a Trivy SARIF report (requires GitHub Advanced Security)"
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      digest:
+        description: "Digest of the pushed image"
+        value: ${{ jobs.publish.outputs.digest }}
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  COSIGN_VERSION: v3.1.7
+  COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+
+jobs:
+  checks:
+    name: Checks
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-checks.yml
+    with:
+      image-name: ${{ inputs.image-name }}
+      dockerfile: ${{ inputs.dockerfile }}
+      context: ${{ inputs.context }}
+      policy-file: ${{ inputs.policy-file }}
+      runs-on: ${{ inputs.runs-on }}
+      hygiene-runs-on: ${{ inputs.hygiene-runs-on }}
+      build-args: ${{ inputs.build-args }}
+      platforms: ${{ inputs.platforms }}
+      test-command: ${{ inputs.test-command }}
+      upload-sarif: ${{ inputs.upload-sarif }}
+
+  publish:
+    name: Push and sign
+    needs: [checks]
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: src
+          persist-credentials: false
+
+      - name: Compute image reference and tags
+        id: meta
+        shell: bash
+        env:
+          IMAGE_INPUT: ${{ inputs.image-name }}
+          TAGS_INPUT: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+          image="$(printf '%s' "$IMAGE_INPUT" | tr '[:upper:]' '[:lower:]')"
+          test -n "$image"
+          tags_file="$RUNNER_TEMP/tags.txt"
+          : > "$tags_file"
+          while IFS= read -r tag; do
+            tag="${tag%$'\r'}"
+            tag="${tag#"${tag%%[![:space:]]*}"}"
+            tag="${tag%"${tag##*[![:space:]]}"}"
+            [ -z "$tag" ] && continue
+            if [ "${#tag}" -gt 128 ]; then
+              echo "::error::tag trop long (> 128 caractères) : $tag"
+              exit 1
+            fi
+            case "$tag" in
+              *[!A-Za-z0-9_.-]*)
+                echo "::error::tag invalide : $tag"
+                exit 1
+                ;;
+            esac
+            echo "$image:$tag" >> "$tags_file"
+          done <<< "$TAGS_INPUT"
+          if [ ! -s "$tags_file" ]; then
+            echo "::error::push exige au moins un tag dans inputs.tags"
+            exit 1
+          fi
+          {
+            echo "image=$image"
+            echo "tags<<EOF"
+            cat "$tags_file"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: src/${{ inputs.context }}
+          file: src/${{ inputs.dockerfile }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ inputs.platforms }}
+          build-args: ${{ inputs.build-args }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          sbom: true
+          provenance: mode=max
+
+      - name: Download SBOM
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.checks.outputs.artifact }}
+          path: reports
+
+      - name: Install cosign
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$bin/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+
+      - name: Sign image and attest SBOM
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          test -f reports/sbom.cdx.json
+          "$RUNNER_TEMP/bin/cosign" sign --yes "${IMAGE}@${DIGEST}"
+          "$RUNNER_TEMP/bin/cosign" attest --yes --type cyclonedx \
+            --predicate reports/sbom.cdx.json "${IMAGE}@${DIGEST}"
+
+      - name: Publish summary
+        if: always()
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Image publiée"
+            echo ""
+            echo "- Image : \`${IMAGE}\`"
+            echo "- Digest : \`${DIGEST}\`"
+            echo "- Tags :"
+            printf '%s\n' "$TAGS" | sed '/^$/d; s/^/- `/; s/$/`/'
+            echo "- Signature : cosign keyless + attestation CycloneDX"
+          } >> "$GITHUB_STEP_SUMMARY"

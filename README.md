@@ -7,24 +7,42 @@ signature cosign keyless).
 
 ## Appel
 
-Le workflow réutilisable vit dans
-[`.github/workflows/docker-checks.yml`](.github/workflows/docker-checks.yml).
-Les dépôts appelants l'épinglent par **SHA complet** :
+Deux workflows réutilisables, pour que les PR n'aient jamais de permission
+d'écriture :
+
+- [`.github/workflows/docker-checks.yml`](.github/workflows/docker-checks.yml) :
+  checks seuls (`contents: read`), appelé sur PR ;
+- [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml) :
+  appelle les checks puis pousse et signe l'image (`contents: read`,
+  `packages: write`, `id-token: write`), appelé par les workflows de
+  publication.
+
+Les dépôts appelants les épinglent par **SHA complet** :
 
 ```yaml
+# docker-ci.yml (PR)
 jobs:
   docker:
     permissions:
       contents: read
-      packages: write
-      id-token: write # uniquement si push: true
     uses: Tasmetu/ci-workflows/.github/workflows/docker-checks.yml@<SHA-40>
     with:
       image-name: ghcr.io/${{ github.repository_owner }}/mon-image
       dockerfile: Dockerfile
       context: .
       policy-file: .github/docker-policy.yml
-      push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+# publish.yml (push main / schedule / dispatch)
+jobs:
+  publish:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: Tasmetu/ci-workflows/.github/workflows/docker-publish.yml@<SHA-40>
+    with:
+      image-name: ghcr.io/${{ github.repository_owner }}/mon-image
+      policy-file: .github/docker-policy.yml
       tags: |
         latest
         sha-${{ github.sha }}
@@ -40,14 +58,14 @@ jobs:
 | `policy-file` | `.github/docker-policy.yml` | Politique Docker du dépôt appelant. |
 | `runs-on` | `k3s` | Runner des jobs Docker. |
 | `hygiene-runs-on` | `k3s-lite` | Runner du job d'hygiène des workflows. |
-| `push` | `false` | Pousse et signe l'image après tous les contrôles. |
-| `tags` | vide | Tags (sans préfixe image), un par ligne, requis si `push: true`. |
 | `build-args` | vide | Arguments de build, un par ligne. |
 | `platforms` | `linux/amd64` | Plateforme cible (une seule). |
 | `test-command` | vide | Commande exécutée dans l'image construite avec le dépôt monté en lecture seule sur `/workspace`. |
 | `upload-sarif` | `false` | Génère et téléverse un SARIF Trivy (nécessite GHAS). |
+| `tags` | requis pour `docker-publish.yml` | Tags (sans préfixe image), un par ligne. |
 
-Sorties : `image` (nom minuscule) et `digest` (digest poussé, vide sans push).
+Sorties : `docker-checks.yml` expose `image` et `artifact` ; `docker-publish.yml`
+expose `digest`.
 
 ### Ce qui est vérifié
 
@@ -66,14 +84,17 @@ Sorties : `image` (nom minuscule) et `digest` (digest poussé, vide sans push).
    que l'uid effectif n'est pas 0 puis exécute `smoke_command`. Les `test_command`
    optionnels tournent dans les mêmes contraintes.
 5. **Trivy** : vulnérabilités et secrets, `CRITICAL,HIGH`, `--ignore-unfixed`,
-   bloquant avant tout push ; rapport tableau dans les logs et en artefact. Les
-   exceptions assumées vivent dans `.trivyignore.yaml` à la racine du dépôt
-   appelant (`id`, `paths`, `statement`, `expired_at`) : la date d'expiration
-   force la revue des exceptions upstream non corrigées (dépendances npm
-   embarquées par exemple).
+   bloquant avant tout push ; rapport tableau dans les logs et en artefact. Le
+   fichier `**/pip/_vendor/bom.cdx.json` est ignoré par défaut : c'est un SBOM
+   embarqué par pip qui fait remonter un faux positif `setuptools` alors que la
+   version installée est corrigée. Les exceptions assumées vivent dans
+   `.trivyignore.yaml` à la racine du dépôt appelant (`id`, `paths`, `statement`,
+   `expired_at`) ; pour les binaires tiers non reconstruits par nos soins (outils
+   Go, npm embarqué), la politique peut lister `trivy_skip_dirs` et/ou
+   `trivy_skip_files` (motif par ligne, séparés par des espaces).
 6. **SBOM** : CycloneDX généré par Trivy et archivé en artefact sur chaque
    exécution.
-7. **Publication** (si `push: true`) : buildx pousse l'image avec
+7. **Publication** (`docker-publish.yml`) : buildx pousse l'image avec
    `sbom: true` et `provenance: mode=max`, puis cosign keyless signe le digest
    et atteste le SBOM CycloneDX.
 
@@ -112,11 +133,16 @@ smoke_tmpfs: /tmp
 forbidden_paths: ""
 # Optionnel : réseau des tests runtime (défaut : none).
 test_network: none
+# Optionnel : exclusions Trivy documentées pour des binaires tiers (espaces).
+trivy_skip_dirs: ""
+trivy_skip_files: ""
 ```
 
 Le workflow lit les clés `max_size_mib`, `hadolint_ignore`, `smoke_command`,
-`smoke_tmpfs`, `forbidden_paths` et `test_network` ; `dockerfile` et `context`
-sont passés comme entrées du workflow.
+`smoke_tmpfs`, `forbidden_paths`, `test_network`, `trivy_skip_dirs` et
+`trivy_skip_files` ; `dockerfile` et `context` sont passés comme entrées du
+workflow. `trivy_skip_dirs` / `trivy_skip_files` doivent rester exceptionnels et
+commentés dans la politique du dépôt.
 
 ### Mettre à jour le workflow central
 
@@ -126,5 +152,5 @@ Les dépôts appelants épinglent le SHA du workflow. Après un changement ici :
 git rev-parse HEAD
 ```
 
-puis mettre à jour le `uses: Tasmetu/ci-workflows/.github/workflows/docker-checks.yml@<sha>`
+puis mettre à jour les `uses: Tasmetu/ci-workflows/.github/workflows/docker-{checks,publish}.yml@<sha>`
 dans les dépôts appelants. Le job `hygiene` vérifie que le SHA reste complet.
