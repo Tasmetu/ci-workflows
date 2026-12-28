@@ -66,7 +66,11 @@ Sorties : `image` (nom minuscule) et `digest` (digest poussé, vide sans push).
    que l'uid effectif n'est pas 0 puis exécute `smoke_command`. Les `test_command`
    optionnels tournent dans les mêmes contraintes.
 5. **Trivy** : vulnérabilités et secrets, `CRITICAL,HIGH`, `--ignore-unfixed`,
-   bloquant avant tout push ; rapport tableau dans les logs et en artefact.
+   bloquant avant tout push ; rapport tableau dans les logs et en artefact. Les
+   exceptions assumées vivent dans `.trivyignore.yaml` à la racine du dépôt
+   appelant (`id`, `paths`, `statement`, `expired_at`) : la date d'expiration
+   force la revue des exceptions upstream non corrigées (dépendances npm
+   embarquées par exemple).
 6. **SBOM** : CycloneDX généré par Trivy et archivé en artefact sur chaque
    exécution.
 7. **Publication** (si `push: true`) : buildx pousse l'image avec

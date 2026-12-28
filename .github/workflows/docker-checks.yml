@@ -200,7 +200,13 @@ jobs:
           UPLOAD_SARIF: ${{ inputs.upload-sarif }}
         run: |
           set -u -o pipefail
-          args=(image --cache-dir "$TRIVY_CACHE" --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1)
+          trivy_ignore=()
+          if [ -f "$GITHUB_WORKSPACE/src/.trivyignore.yaml" ]; then
+            trivy_ignore=(--ignorefile "$GITHUB_WORKSPACE/src/.trivyignore.yaml")
+          elif [ -f "$GITHUB_WORKSPACE/src/.trivyignore" ]; then
+            trivy_ignore=(--ignorefile "$GITHUB_WORKSPACE/src/.trivyignore")
+          fi
+          args=(image --cache-dir "$TRIVY_CACHE" "${trivy_ignore[@]}" --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1)
           set +e
           trivy "${args[@]}" --format table local/ci-image:scan | tee trivy-report.txt
           code=${PIPESTATUS[0]}
